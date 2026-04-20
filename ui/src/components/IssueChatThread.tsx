@@ -88,7 +88,7 @@ import { cn, formatDateTime, formatShortDate } from "../lib/utils";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Textarea } from "@/components/ui/textarea";
-import { AlertTriangle, ArrowRight, Brain, Check, ChevronDown, Copy, Hammer, Loader2, MoreHorizontal, Paperclip, Search, Square, ThumbsDown, ThumbsUp } from "lucide-react";
+import { AlertTriangle, ArrowRight, Brain, Check, ChevronDown, Copy, ExternalLink, Hammer, Loader2, MoreHorizontal, Paperclip, Square, ThumbsDown, ThumbsUp } from "lucide-react";
 
 interface IssueChatMessageContext {
   feedbackVoteByTargetId: Map<string, FeedbackVoteValue>;
@@ -454,6 +454,18 @@ function commentDateLabel(date: Date | string | undefined): string {
   return formatShortDate(date);
 }
 
+export function resolveDigestSections(text: string): { summary: string; details: string } | null {
+  const blocks = text
+    .split(/\n\s*\n/)
+    .map((block) => block.trim())
+    .filter(Boolean);
+  if (blocks.length < 2) return null;
+  const [summary, ...rest] = blocks;
+  const details = rest.join("\n\n").trim();
+  if (!summary || !details) return null;
+  return { summary, details };
+}
+
 function IssueChatTextPart({ text, recessed }: { text: string; recessed?: boolean }) {
   const { onImageClick } = useContext(IssueChatCtx);
   return (
@@ -465,6 +477,46 @@ function IssueChatTextPart({ text, recessed }: { text: string; recessed?: boolea
     >
       {text}
     </MarkdownBody>
+  );
+}
+
+function IssueChatDigestCard({
+  summary,
+  details,
+  title = "Summary",
+}: {
+  summary: string;
+  details: string;
+  title?: string;
+}) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div className="rounded-xl border border-border/60 bg-card/70 px-4 py-3">
+      <div className="mb-2 flex items-center gap-2">
+        <span className="text-[10px] font-semibold uppercase tracking-[0.16em] text-muted-foreground/70">{title}</span>
+        <span className="h-px flex-1 bg-border/50" />
+      </div>
+      <MarkdownBody className="text-sm leading-6 [&_p]:mb-2 [&_ul]:my-1 [&_li]:my-0 [&_strong]:font-semibold [&_strong]:text-foreground" softBreaks>
+        {summary}
+      </MarkdownBody>
+      <button
+        type="button"
+        className="mt-2 flex w-full items-center gap-2 rounded-md px-1 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-accent/5 hover:text-foreground"
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span>{open ? "Hide details" : "Show details"}</span>
+        <span className="text-muted-foreground/50">raw thread context</span>
+        <ChevronDown className={cn("ml-auto h-3.5 w-3.5 transition-transform", open && "rotate-180")} />
+      </button>
+      {open ? (
+        <div className="mt-2 border-l border-border/40 pl-3">
+          <MarkdownBody className="text-sm leading-6 text-muted-foreground [&_p]:mb-2 [&_ul]:my-1 [&_li]:my-0 [&_strong]:font-semibold [&_strong]:text-foreground" softBreaks>
+            {details}
+          </MarkdownBody>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -915,6 +967,8 @@ function IssueChatUserMessage() {
   const pending = custom.clientStatus === "pending";
   const queueTargetRunId = typeof custom.queueTargetRunId === "string" ? custom.queueTargetRunId : null;
   const [copied, setCopied] = useState(false);
+  const textParts = message.content.filter((part): part is { type: "text"; text: string } => part.type === "text" && !!part.text);
+  const digest = textParts.length === 1 ? resolveDigestSections(textParts[0].text) : null;
 
   return (
     <MessagePrimitive.Root id={anchorId}>
@@ -958,11 +1012,15 @@ function IssueChatUserMessage() {
               </div>
             ) : null}
             <div className="space-y-3">
-              <MessagePrimitive.Parts
-                components={{
-                  Text: ({ text }) => <IssueChatTextPart text={text} />,
-                }}
-              />
+              {digest ? (
+                <IssueChatDigestCard summary={digest.summary} details={digest.details} title="Message" />
+              ) : (
+                <MessagePrimitive.Parts
+                  components={{
+                    Text: ({ text }) => <IssueChatTextPart text={text} />,
+                  }}
+                />
+              )}
             </div>
           </div>
 
@@ -1013,6 +1071,80 @@ function IssueChatUserMessage() {
   );
 }
 
+function IssueChatRunReviewCard({ text }: { text: string }) {
+  return (
+    <div className="mb-1 rounded-lg border border-border/60 bg-card/70 px-4 py-3">
+      <MarkdownBody className="text-sm leading-6 [&_p]:mb-2 [&_ul]:my-1 [&_li]:my-0 [&_strong]:font-semibold [&_strong]:text-foreground">
+        {text}
+      </MarkdownBody>
+    </div>
+  );
+}
+
+function parseReviewEntryHref(entry: string): { label: string; href: string } | null {
+  const stripped = entry.replace(/^-\s*/, "").trim();
+  // Markdown link: [label](url)
+  const mdMatch = stripped.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)/);
+  if (mdMatch) return { label: mdMatch[1], href: mdMatch[2] };
+  // Bare URL
+  if (stripped.startsWith("http://") || stripped.startsWith("https://")) {
+    try {
+      const url = new URL(stripped);
+      // GitHub PR/issue: show "owner/repo #123"
+      const ghMatch = url.pathname.match(/^\/([^/]+\/[^/]+)\/(pull|issues?)\/(\d+)/);
+      const label = ghMatch ? `${ghMatch[1]} #${ghMatch[3]}` : url.hostname + url.pathname.replace(/\/$/, "");
+      return { label, href: stripped };
+    } catch {
+      return { label: stripped.slice(0, 60), href: stripped };
+    }
+  }
+  return null;
+}
+
+function ReviewLinkChips({ entries }: { entries: string[] }) {
+  if (!entries || entries.length === 0) return null;
+  const chips = entries
+    .map((e) => {
+      const parsed = parseReviewEntryHref(e);
+      if (parsed) return parsed;
+      // Non-URL path/text — show as a plain chip
+      const label = e.replace(/^-\s*/, "").trim();
+      return label ? { label, href: null as string | null } : null;
+    })
+    .filter((c): c is { label: string; href: string | null } => c !== null && c.label.length > 0);
+
+  if (chips.length === 0) return null;
+
+  return (
+    <div className="mt-2.5">
+      <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/60">Files &amp; links</p>
+      <div className="flex flex-wrap gap-1.5">
+        {chips.map((chip, i) =>
+          chip.href ? (
+            <a
+              key={i}
+              href={chip.href}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-accent/30 px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-border/80 hover:bg-accent/50"
+            >
+              <ExternalLink className="h-3 w-3 shrink-0 text-muted-foreground" />
+              <span className="max-w-[260px] truncate">{chip.label}</span>
+            </a>
+          ) : (
+            <span
+              key={i}
+              className="inline-flex items-center rounded-md border border-border/60 bg-accent/20 px-2.5 py-1 font-mono text-[11px] text-muted-foreground"
+            >
+              {chip.label}
+            </span>
+          ),
+        )}
+      </div>
+    </div>
+  );
+}
+
 function IssueChatAssistantMessage() {
   const {
     feedbackVoteByTargetId,
@@ -1047,8 +1179,30 @@ function IssueChatAssistantMessage() {
   const runHref = runId && runAgentId ? `/agents/${runAgentId}/runs/${runId}` : null;
   const canStopRun = canStopIssueChatRun({ runId, runStatus, activeRunIds });
   const chainOfThoughtLabel = typeof custom.chainOfThoughtLabel === "string" ? custom.chainOfThoughtLabel : null;
+  const reviewSummaryText = typeof custom.reviewSummaryText === "string" && custom.reviewSummaryText
+    ? custom.reviewSummaryText
+    : null;
+  const commentSummaryText = typeof custom.commentSummaryText === "string" && custom.commentSummaryText
+    ? custom.commentSummaryText
+    : null;
+  // For long agent comments, use the pre-extracted lead paragraph (from metadata)
+  // rather than the naive double-newline split, which is too aggressive.
+  const activeSummaryText = reviewSummaryText ?? commentSummaryText;
+  const reviewLinksAndFiles = Array.isArray(custom.reviewLinksAndFiles)
+    ? (custom.reviewLinksAndFiles as string[])
+    : [];
   const hasCoT = message.content.some((p) => p.type === "reasoning" || p.type === "tool-call");
-  const isFoldable = !isRunning && !!chainOfThoughtLabel;
+  const textParts = message.content.filter((part): part is { type: "text"; text: string } => part.type === "text" && !!part.text);
+  const preferConversationView = textParts.length > 0 && hasCoT;
+  // Only use paragraph-split digest for mid-length messages (30–350 chars) that
+  // don't already have a structured summary via commentSummaryText.
+  const plainMessageDigest = !isRunning && !hasCoT && !commentSummaryText && textParts.length === 1 && textParts[0].text.length > 30
+    ? resolveDigestSections(textParts[0].text)
+    : null;
+  const isFoldable = !isRunning && (!!chainOfThoughtLabel || !!commentSummaryText);
+  // Show summary card outside the fold for: historical runs with review summary,
+  // OR long agent comments with an extracted lead paragraph.
+  const isCompletedWithSummary = !isRunning && !!activeSummaryText;
   const [folded, setFolded] = useState(isFoldable);
   const [prevFoldKey, setPrevFoldKey] = useState({ messageId: message.id, isFoldable });
 
@@ -1091,69 +1245,81 @@ function IssueChatAssistantMessage() {
         </Avatar>
 
         <div className="min-w-0 flex-1">
-          {isFoldable ? (
-            <button
-              type="button"
-              className="group flex w-full items-center gap-2 py-0.5 text-left"
-              onClick={() => setFolded((v) => !v)}
-            >
-              <span className="text-sm font-medium text-foreground">{authorName}</span>
-              <span className="text-xs text-muted-foreground/60">{chainOfThoughtLabel?.toLowerCase()}</span>
-              <span className="ml-auto flex items-center gap-1.5">
-                {message.createdAt ? (
-                  <span className="text-[11px] text-muted-foreground/50">
-                    {commentDateLabel(message.createdAt)}
-                  </span>
-                ) : null}
-                <ChevronDown className={cn("h-3.5 w-3.5 text-muted-foreground/40 transition-transform", !folded && "rotate-180")} />
-              </span>
-            </button>
-          ) : (
-            <div className="mb-1.5 flex items-center gap-2">
-              <span className="text-sm font-medium text-foreground">{authorName}</span>
-              {isRunning ? (
-                <span className="inline-flex items-center gap-1 rounded-full border border-cyan-400/40 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.14em] text-cyan-700 dark:text-cyan-200">
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                  Running
-                </span>
-              ) : null}
-            </div>
-          )}
-
-          {!folded ? (
+          {isCompletedWithSummary ? (
+            // Completed run with structured review summary:
+            // Summary card is always visible; execution details are collapsed below.
             <>
-              <div className="space-y-3">
-                <MessagePrimitive.Parts
-                  components={{
-                    Text: ({ text }) => <IssueChatTextPart text={text} recessed={hasCoT} />,
-                    ChainOfThought: IssueChatChainOfThought,
-                  }}
-                />
-                {message.content.length === 0 && waitingText ? (
-                  <div className="flex items-center gap-2.5 rounded-lg px-1 py-2">
-                    <span className="inline-flex items-center gap-2 text-sm font-medium text-foreground/80">
-                      {agentIcon ? (
-                        <AgentIcon icon={agentIcon} className="h-4 w-4 shrink-0" />
-                      ) : (
-                        <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />
-                      )}
-                      <span className="shimmer-text">{waitingText}</span>
-                    </span>
-                  </div>
-                ) : null}
-                {notices.length > 0 ? (
-                  <div className="space-y-2">
-                    {notices.map((notice, index) => (
-                      <div
-                        key={`${message.id}:notice:${index}`}
-                        className="rounded-sm border border-border/60 bg-accent/20 px-3 py-2 text-sm text-muted-foreground"
-                      >
-                        {notice}
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
+              <div className="mb-2 flex items-center gap-2">
+                <span className="text-sm font-medium text-foreground">{authorName}</span>
+                <div className="ml-auto flex items-center gap-2">
+                  {runHref ? (
+                    <Button variant="outline" size="sm" className="h-6 gap-1 px-2 text-xs" asChild>
+                      <Link to={runHref} target="_blank" rel="noreferrer noopener">
+                        <ExternalLink className="h-3 w-3" />
+                        Open run
+                      </Link>
+                    </Button>
+                  ) : null}
+                  {message.createdAt ? (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <a
+                          href={anchorId ? `#${anchorId}` : undefined}
+                          className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+                        >
+                          {commentDateLabel(message.createdAt)}
+                        </a>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom" className="text-xs">
+                        {formatDateTime(message.createdAt)}
+                      </TooltipContent>
+                    </Tooltip>
+                  ) : null}
+                </div>
               </div>
+
+              <IssueChatRunReviewCard text={activeSummaryText!} />
+              <ReviewLinkChips entries={reviewLinksAndFiles} />
+
+              {isFoldable ? (
+                <button
+                  type="button"
+                  className="group mt-1 flex w-full items-center gap-2 rounded-lg px-1 py-1.5 text-left transition-colors hover:bg-accent/5"
+                  onClick={() => setFolded((v) => !v)}
+                >
+                  <span className="text-xs text-muted-foreground/55">
+                    {chainOfThoughtLabel
+                      ? `${chainOfThoughtLabel.toLowerCase()} — execution details`
+                      : "Full message"}
+                  </span>
+                  <ChevronDown
+                    className={cn("ml-auto h-3.5 w-3.5 text-muted-foreground/40 transition-transform", !folded && "rotate-180")}
+                  />
+                </button>
+              ) : null}
+
+              {!folded ? (
+                <div className="mt-1 space-y-3 border-l border-border/40 pl-3">
+                  <MessagePrimitive.Parts
+                    components={{
+                      Text: ({ text }) => <IssueChatTextPart text={text} recessed={hasCoT} />,
+                      ChainOfThought: IssueChatChainOfThought,
+                    }}
+                  />
+                  {notices.length > 0 ? (
+                    <div className="space-y-2">
+                      {notices.map((notice, index) => (
+                        <div
+                          key={`${message.id}:notice:${index}`}
+                          className="rounded-sm border border-border/60 bg-accent/20 px-3 py-2 text-sm text-muted-foreground"
+                        >
+                          {notice}
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
 
               <div className="mt-2 flex items-center gap-1">
                 <ActionBarPrimitive.Copy
@@ -1173,69 +1339,180 @@ function IssueChatAssistantMessage() {
                     onVote={handleVote}
                   />
                 ) : null}
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <a
-                      href={anchorId ? `#${anchorId}` : undefined}
-                      className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
-                    >
-                      {message.createdAt ? commentDateLabel(message.createdAt) : ""}
-                    </a>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom" className="text-xs">
-                    {message.createdAt ? formatDateTime(message.createdAt) : ""}
-                  </TooltipContent>
-                </Tooltip>
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="icon-xs"
-                      className="text-muted-foreground hover:text-foreground"
-                      title="More actions"
-                      aria-label="More actions"
-                    >
-                      <MoreHorizontal className="h-3.5 w-3.5" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end">
-                    <DropdownMenuItem
-                      onClick={() => {
-                        const text = message.content
-                          .filter((p): p is { type: "text"; text: string } => p.type === "text")
-                          .map((p) => p.text)
-                          .join("\n\n");
-                        void navigator.clipboard.writeText(text);
-                      }}
-                    >
-                      <Copy className="mr-2 h-3.5 w-3.5" />
-                      Copy message
-                    </DropdownMenuItem>
-                    {canStopRun && onStopRun && runId ? (
-                      <DropdownMenuItem
-                        disabled={stoppingRunId === runId}
-                        className="text-red-700 focus:text-red-800 dark:text-red-300 dark:focus:text-red-200"
-                        onSelect={() => {
-                          void onStopRun(runId);
-                        }}
-                      >
-                        <Square className="mr-2 h-3.5 w-3.5 fill-current" />
-                        {stoppingRunId === runId ? "Stopping…" : "Stop run"}
-                      </DropdownMenuItem>
-                    ) : null}
-                    {runHref ? (
-                      <DropdownMenuItem asChild>
-                        <Link to={runHref} target="_blank" rel="noreferrer noopener">
-                          <Search className="mr-2 h-3.5 w-3.5" />
-                          View run
-                        </Link>
-                      </DropdownMenuItem>
-                    ) : null}
-                  </DropdownMenuContent>
-                </DropdownMenu>
               </div>
             </>
-          ) : null}
+          ) : (
+            // Regular message / live run: existing fold behavior.
+            <>
+              {isFoldable ? (
+                <div className="flex w-full items-center gap-1.5 py-0.5">
+                  <button
+                    type="button"
+                    className="group flex flex-1 min-w-0 items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors hover:bg-accent/5"
+                    onClick={() => setFolded((v) => !v)}
+                  >
+                    <span className="text-sm font-medium text-foreground">{authorName}</span>
+                    <span className="text-xs text-muted-foreground/60">{chainOfThoughtLabel?.toLowerCase()}</span>
+                    <span className="ml-auto flex items-center gap-1.5 shrink-0">
+                      {message.createdAt ? (
+                        <span className="text-[11px] text-muted-foreground/50">
+                          {commentDateLabel(message.createdAt)}
+                        </span>
+                      ) : null}
+                      <ChevronDown className={cn("h-3.5 w-3.5 text-muted-foreground/40 transition-transform", !folded && "rotate-180")} />
+                    </span>
+                  </button>
+                  {runHref ? (
+                    <Link
+                      to={runHref}
+                      target="_blank"
+                      rel="noreferrer noopener"
+                      className="shrink-0 inline-flex items-center gap-1 rounded border border-border/70 px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:border-border hover:bg-accent/40 hover:text-foreground"
+                    >
+                      Open run <ExternalLink className="h-3 w-3" />
+                    </Link>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="mb-1.5 flex items-center gap-2">
+                  <span className="text-sm font-medium text-foreground">{authorName}</span>
+                  {isRunning ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-cyan-400/40 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.14em] text-cyan-700 dark:text-cyan-200">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      Running
+                    </span>
+                  ) : null}
+                </div>
+              )}
+
+              {!folded ? (
+                <>
+                  <div className="space-y-3">
+                    {plainMessageDigest ? (
+                      <IssueChatDigestCard summary={plainMessageDigest.summary} details={plainMessageDigest.details} />
+                    ) : preferConversationView ? (
+                      <div className="space-y-3">
+                        {textParts.map((part, index) => (
+                          <IssueChatTextPart key={`${message.id}:text:${index}`} text={part.text} recessed={false} />
+                        ))}
+                      </div>
+                    ) : (
+                      <MessagePrimitive.Parts
+                        components={{
+                          Text: ({ text }) => <IssueChatTextPart text={text} recessed={hasCoT} />,
+                          ChainOfThought: IssueChatChainOfThought,
+                        }}
+                      />
+                    )}
+                    {message.content.length === 0 && waitingText ? (
+                      <div className="flex items-center gap-2.5 rounded-lg px-1 py-2">
+                        <span className="inline-flex items-center gap-2 text-sm font-medium text-foreground/80">
+                          {agentIcon ? (
+                            <AgentIcon icon={agentIcon} className="h-4 w-4 shrink-0" />
+                          ) : (
+                            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />
+                          )}
+                          <span className="shimmer-text">{waitingText}</span>
+                        </span>
+                      </div>
+                    ) : null}
+                    {notices.length > 0 && !preferConversationView ? (
+                      <div className="space-y-2">
+                        {notices.map((notice, index) => (
+                          <div
+                            key={`${message.id}:notice:${index}`}
+                            className="rounded-sm border border-border/60 bg-accent/20 px-3 py-2 text-sm text-muted-foreground"
+                          >
+                            {notice}
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <div className="mt-2 flex items-center gap-1">
+                    <ActionBarPrimitive.Copy
+                      copiedDuration={2000}
+                      className="group inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground data-[copied=true]:text-foreground"
+                      title="Copy message"
+                      aria-label="Copy message"
+                    >
+                      <Copy className="h-3.5 w-3.5 group-data-[copied=true]:hidden" />
+                      <Check className="hidden h-3.5 w-3.5 group-data-[copied=true]:block" />
+                    </ActionBarPrimitive.Copy>
+                    {commentId && onVote ? (
+                      <IssueChatFeedbackButtons
+                        activeVote={activeVote}
+                        sharingPreference={feedbackDataSharingPreference}
+                        termsUrl={feedbackTermsUrl ?? null}
+                        onVote={handleVote}
+                      />
+                    ) : null}
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <a
+                          href={anchorId ? `#${anchorId}` : undefined}
+                          className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+                        >
+                          {message.createdAt ? commentDateLabel(message.createdAt) : ""}
+                        </a>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom" className="text-xs">
+                        {message.createdAt ? formatDateTime(message.createdAt) : ""}
+                      </TooltipContent>
+                    </Tooltip>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          className="text-muted-foreground hover:text-foreground"
+                          title="More actions"
+                          aria-label="More actions"
+                        >
+                          <MoreHorizontal className="h-3.5 w-3.5" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        <DropdownMenuItem
+                          onClick={() => {
+                            const text = message.content
+                              .filter((p): p is { type: "text"; text: string } => p.type === "text")
+                              .map((p) => p.text)
+                              .join("\n\n");
+                            void navigator.clipboard.writeText(text);
+                          }}
+                        >
+                          <Copy className="mr-2 h-3.5 w-3.5" />
+                          Copy message
+                        </DropdownMenuItem>
+                        {canStopRun && onStopRun && runId ? (
+                          <DropdownMenuItem
+                            disabled={stoppingRunId === runId}
+                            className="text-red-700 focus:text-red-800 dark:text-red-300 dark:focus:text-red-200"
+                            onSelect={() => {
+                              void onStopRun(runId);
+                            }}
+                          >
+                            <Square className="mr-2 h-3.5 w-3.5 fill-current" />
+                            {stoppingRunId === runId ? "Stopping…" : "Stop run"}
+                          </DropdownMenuItem>
+                        ) : null}
+                        {runHref ? (
+                          <DropdownMenuItem asChild>
+                            <Link to={runHref} target="_blank" rel="noreferrer noopener">
+                              <ExternalLink className="mr-2 h-3.5 w-3.5" />
+                              View run
+                            </Link>
+                          </DropdownMenuItem>
+                        ) : null}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div>
+                </>
+              ) : null}
+            </>
+          )}
         </div>
       </div>
     </MessagePrimitive.Root>

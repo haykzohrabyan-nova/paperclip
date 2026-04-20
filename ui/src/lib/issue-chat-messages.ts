@@ -38,6 +38,7 @@ export interface IssueChatLinkedRun {
   startedAt: Date | string | null;
   finishedAt?: Date | string | null;
   hasStoredOutput?: boolean;
+  resultJson?: Record<string, unknown> | null;
 }
 
 export interface IssueChatTranscriptEntry {
@@ -177,6 +178,94 @@ function stringifyUnknown(value: unknown) {
   }
 }
 
+function firstRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
+function firstString(...values: unknown[]) {
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+
+function toBulletList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
+    .filter(Boolean);
+}
+
+function formatSummarySection(title: string, lines: string[]) {
+  const filtered = lines.map((line) => line.trim()).filter(Boolean);
+  if (filtered.length === 0) return "";
+  return [`**${title}**`, ...filtered].join("\n");
+}
+
+function buildRunReviewSummary(run: IssueChatLinkedRun) {
+  const result = firstRecord(run.resultJson);
+  if (!result) return "";
+
+  const reviewSummary = firstRecord(result.reviewSummary) ?? firstRecord(result.review_summary);
+  const whatWasDone = firstString(
+    reviewSummary?.whatWasDone,
+    reviewSummary?.what_was_done,
+    result.whatWasDone,
+    result.what_was_done,
+    result.summary,
+    result.result,
+  );
+  const whatChanged = firstString(
+    reviewSummary?.whatChanged,
+    reviewSummary?.what_changed,
+    result.whatChanged,
+    result.what_changed,
+  );
+  const whatToReview = firstString(
+    reviewSummary?.whatYouNeedToReview,
+    reviewSummary?.what_you_need_to_review,
+    result.whatYouNeedToReview,
+    result.what_you_need_to_review,
+  );
+  const doYouNeedToReadTheRest = firstString(
+    reviewSummary?.doYouActuallyNeedToReadTheRest,
+    reviewSummary?.do_you_actually_need_to_read_the_rest,
+    result.doYouActuallyNeedToReadTheRest,
+    result.do_you_actually_need_to_read_the_rest,
+  );
+  const recommendedNextAction = firstString(
+    reviewSummary?.recommendedNextAction,
+    reviewSummary?.recommended_next_action,
+    result.recommendedNextAction,
+    result.recommended_next_action,
+  );
+  const sections = [
+    formatSummarySection("What was done", whatWasDone ? [whatWasDone] : []),
+    formatSummarySection("What changed", whatChanged ? [whatChanged] : []),
+    formatSummarySection("What you need to review", whatToReview ? [whatToReview] : []),
+    formatSummarySection(
+      "Do you actually need to read the rest?",
+      doYouNeedToReadTheRest ? [doYouNeedToReadTheRest] : [],
+    ),
+    formatSummarySection("Recommended next action", recommendedNextAction ? [recommendedNextAction] : []),
+  ].filter(Boolean);
+
+  return sections.join("\n\n");
+}
+
+function extractRunLinksAndFiles(run: IssueChatLinkedRun): string[] {
+  const result = firstRecord(run.resultJson);
+  if (!result) return [];
+  const reviewSummary = firstRecord(result.reviewSummary) ?? firstRecord(result.review_summary);
+  return [
+    ...toBulletList(reviewSummary?.filesAndLinks ?? reviewSummary?.files_and_links),
+    ...toBulletList(result.filesAndLinks ?? result.files_and_links),
+  ];
+}
+
 function mergePartText(
   previous: TextMessagePart | ReasoningMessagePart,
   next: TextMessagePart | ReasoningMessagePart,
@@ -266,6 +355,42 @@ function createAssistantMetadata(custom: Record<string, unknown>) {
   } as const;
 }
 
+/**
+ * For long agent comments, extract the "lead" paragraph as a summary so the
+ * thread can show summary-outside / details-inside the fold.  Returns null for
+ * short comments or when no good split point exists.
+ */
+export function extractCommentSummary(body: string): string | null {
+  const trimmed = body.trim();
+  if (trimmed.length < 200) return null;
+
+  const lines = trimmed.split("\n");
+  const summaryLines: string[] = [];
+
+  for (const line of lines) {
+    // Stop at any markdown heading (second section or deeper)
+    if (summaryLines.length > 0 && /^#{1,4}\s/.test(line)) break;
+    // Stop at a fenced code block
+    if (line.startsWith("```")) break;
+    // Stop at a horizontal rule
+    if (/^---+$/.test(line.trim())) break;
+    // After at least 2 non-empty lines, stop at a blank line that follows content
+    const hasContent = summaryLines.some((l) => l.trim().length > 0);
+    if (hasContent && line.trim() === "") {
+      // Peek: if next non-empty line is a list or heading, stop here
+      const nextContent = lines.slice(summaryLines.length + 1).find((l) => l.trim().length > 0);
+      if (!nextContent || /^[#\-\*\d]/.test(nextContent.trim()) || nextContent.startsWith("```")) break;
+      // Otherwise keep going (paragraph continuation)
+    }
+    summaryLines.push(line);
+  }
+
+  const summary = summaryLines.join("\n").trim();
+  // Must be meaningfully shorter than the full body and non-trivial
+  if (summary.length < 30 || summary.length >= trimmed.length * 0.85) return null;
+  return summary;
+}
+
 function authorNameForComment(
   comment: IssueChatComment,
   agentMap?: Map<string, Agent>,
@@ -291,6 +416,10 @@ function createCommentMessage(args: {
   const { comment, agentMap, currentUserId, companyId, projectId } = args;
   const createdAt = toDate(comment.createdAt);
   const authorName = authorNameForComment(comment, agentMap, currentUserId);
+  const commentSummaryText = comment.authorAgentId
+    ? (extractCommentSummary(comment.body) ?? null)
+    : null;
+
   const custom = {
     kind: "comment",
     commentId: comment.id,
@@ -306,6 +435,7 @@ function createCommentMessage(args: {
     queueState: comment.queueState ?? null,
     queueTargetRunId: comment.queueTargetRunId ?? null,
     interruptedRunId: comment.interruptedRunId ?? null,
+    commentSummaryText,
   };
 
   if (comment.authorAgentId) {
@@ -503,7 +633,10 @@ function createHistoricalTranscriptMessage(args: {
   const agentName = run.agentName ?? agentMap?.get(run.agentId)?.name ?? run.agentId.slice(0, 8);
   const compactedTranscript = compactIssueChatTranscript(transcript);
   const { parts, notices, segments } = buildAssistantPartsFromTranscript(compactedTranscript);
+  const reviewSummary = buildRunReviewSummary(run);
   const waitingText = hasOutput ? "" : "Run finished";
+  // Review summary lives in metadata so it renders OUTSIDE the fold toggle,
+  // keeping the execution transcript buried below without hiding the summary.
   const content = parts.length > 0
     ? parts
     : waitingText
@@ -527,6 +660,8 @@ function createHistoricalTranscriptMessage(args: {
       waitingText,
       chainOfThoughtLabel: runDurationLabel(run),
       chainOfThoughtSegments: segments,
+      reviewSummaryText: reviewSummary || null,
+      reviewLinksAndFiles: extractRunLinksAndFiles(run),
     }),
   };
   return message;
